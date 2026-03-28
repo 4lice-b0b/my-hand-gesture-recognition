@@ -1,5 +1,3 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
 import csv
 import copy
 import argparse
@@ -15,6 +13,145 @@ from utils import CvFpsCalc
 from model import KeyPointClassifier
 from model import PointHistoryClassifier
 
+import time
+
+class GestureSequenceDetector:
+    """
+    用于识别 OPEN -> FIST -> OPEN 序列
+    """
+
+    STATE_IDLE = 0
+    STATE_GOT_OPEN_1 = 1
+    STATE_GOT_FIST = 2
+
+    def __init__(self,
+                 open_id,
+                 fist_id,
+                 stable_window_size=7,
+                 stable_threshold=0.7,
+                 step_timeout=0.5,
+                 cooldown_time=0.2):
+        self.open_id = open_id
+        self.fist_id = fist_id
+
+        self.stable_window = deque(maxlen=stable_window_size)
+        self.stable_threshold = stable_threshold
+
+        self.state = self.STATE_IDLE
+        self.last_state_time = 0.0
+
+        self.cooldown_time = cooldown_time
+        self.last_trigger_time = 0.0
+
+        self.last_stable_gesture = None
+        self.step_timeout = step_timeout
+
+    def reset(self):
+        self.state = self.STATE_IDLE
+        self.last_state_time = time.time()
+
+    def _get_stable_gesture(self):
+        """
+        对最近几帧 hand_sign_id 做投票，返回稳定手势:
+        - "OPEN"
+        - "FIST"
+        - None
+        """
+        if len(self.stable_window) < self.stable_window.maxlen:
+            return None
+
+        counter = Counter(self.stable_window)
+        gesture_id, count = counter.most_common(1)[0]
+        ratio = count / len(self.stable_window)
+
+        if ratio < self.stable_threshold:
+            return None
+
+        if gesture_id == self.open_id:
+            return "OPEN"
+        elif gesture_id == self.fist_id:
+            return "FIST"
+        else:
+            return None
+
+    def update(self, hand_sign_id):
+        """
+        每帧调用一次
+        返回:
+        - triggered: 是否成功识别序列并触发
+        - stable_gesture: 当前稳定手势（OPEN/FIST/None）
+        - fsm_text: 当前状态机状态文本
+        """
+        now = time.time()
+
+        # 冷却中：不响应
+        if now - self.last_trigger_time < self.cooldown_time:
+            self.stable_window.append(hand_sign_id)
+            stable_gesture = self._get_stable_gesture()
+            return False, stable_gesture, "COOLDOWN"
+
+        self.stable_window.append(hand_sign_id)
+        stable_gesture = self._get_stable_gesture()
+
+        # 没有稳定结果，不推进状态机
+        if stable_gesture is None:
+            # 但如果已经在序列中，要检查是否超时
+            if self.state != self.STATE_IDLE:
+                if now - self.last_state_time > self.step_timeout:
+                    self.reset()
+            return False, None, self._state_name()
+
+        # 只在“稳定手势发生变化”时才作为一个新事件
+        if stable_gesture == self.last_stable_gesture:
+            if self.state != self.STATE_IDLE:
+                if now - self.last_state_time > self.step_timeout:
+                    self.reset()
+            return False, stable_gesture, self._state_name()
+
+        self.last_stable_gesture = stable_gesture
+
+        # 状态机转移
+        if self.state == self.STATE_IDLE:
+            if stable_gesture == "OPEN":
+                self.state = self.STATE_GOT_OPEN_1
+                self.last_state_time = now
+
+        elif self.state == self.STATE_GOT_OPEN_1:
+            if now - self.last_state_time > self.step_timeout:
+                self.reset()
+            elif stable_gesture == "FIST":
+                self.state = self.STATE_GOT_FIST
+                self.last_state_time = now
+            elif stable_gesture == "OPEN":
+                # 继续等待，不重置
+                self.last_state_time = now
+            else:
+                self.reset()
+
+        elif self.state == self.STATE_GOT_FIST:
+            if now - self.last_state_time > self.step_timeout:
+                self.reset()
+            elif stable_gesture == "OPEN":
+                # 识别成功
+                self.last_trigger_time = now
+                self.reset()
+                return True, stable_gesture, "TRIGGERED"
+            elif stable_gesture == "FIST":
+                self.last_state_time = now
+            else:
+                self.reset()
+
+        return False, stable_gesture, self._state_name()
+
+    def _state_name(self):
+        if self.state == self.STATE_IDLE:
+            return "IDLE"
+        elif self.state == self.STATE_GOT_OPEN_1:
+            return "WAIT_FIST"
+        elif self.state == self.STATE_GOT_FIST:
+            return "WAIT_OPEN_2"
+        return "UNKNOWN"
+    
 
 def get_args():
     parser = argparse.ArgumentParser()
@@ -77,6 +214,7 @@ def main():
         keypoint_classifier_labels = [
             row[0] for row in keypoint_classifier_labels
         ]
+
     with open(
             'model/point_history_classifier/point_history_classifier_label.csv',
             encoding='utf-8-sig') as f:
@@ -84,7 +222,14 @@ def main():
         point_history_classifier_labels = [
             row[0] for row in point_history_classifier_labels
         ]
-
+    gesture_sequence_detector = GestureSequenceDetector(
+        open_id=0,
+        fist_id=1,
+        stable_window_size=7,   # 最近7帧投票
+        stable_threshold=0.7,   # 至少70%一致才算稳定
+        step_timeout=1.2,       # 每一步最多间隔1.2秒
+        cooldown_time=0.5       # 触发后冷却1.5秒
+    )
     # FPS Measurement ########################################################
     cvFpsCalc = CvFpsCalc(buffer_len=10)
 
@@ -100,7 +245,8 @@ def main():
 
     while True:
         fps = cvFpsCalc.get()
-
+        stable_gesture_text = ""
+        fsm_state_text = ""
         # Process Key (ESC: end) #################################################
         key = cv.waitKey(10)
         if key == 27:  # ESC
@@ -129,10 +275,11 @@ def main():
                 brect = calc_bounding_rect(debug_image, hand_landmarks)
                 # Landmark calculation
                 landmark_list = calc_landmark_list(debug_image, hand_landmarks)
-
+        
                 # Conversion to relative coordinates / normalized coordinates
                 pre_processed_landmark_list = pre_process_landmark(
                     landmark_list)
+               
                 pre_processed_point_history_list = pre_process_point_history(
                     debug_image, point_history)
                 # Write to the dataset file
@@ -141,10 +288,19 @@ def main():
 
                 # Hand sign classification
                 hand_sign_id = keypoint_classifier(pre_processed_landmark_list)
+
+                triggered, stable_gesture, fsm_text = gesture_sequence_detector.update(hand_sign_id)
+                stable_gesture_text = stable_gesture if stable_gesture is not None else ""
+                fsm_state_text = fsm_text
+                if triggered:
+                    toggle_light()
+
                 if hand_sign_id == 2:  # Point gesture
                     point_history.append(landmark_list[8])
                 else:
                     point_history.append([0, 0])
+                    stable_gesture_text = ""
+                    fsm_state_text = "NO_HAND"
 
                 # Finger gesture classification
                 finger_gesture_id = 0
@@ -172,7 +328,8 @@ def main():
             point_history.append([0, 0])
 
         debug_image = draw_point_history(debug_image, point_history)
-        debug_image = draw_info(debug_image, fps, mode, number)
+        debug_image = draw_info(debug_image, fps, mode, number,
+                                stable_gesture_text, fsm_state_text)
 
         # Screen reflection #############################################################
         cv.imshow('Hand Gesture Recognition', debug_image)
@@ -521,7 +678,7 @@ def draw_point_history(image, point_history):
     return image
 
 
-def draw_info(image, fps, mode, number):
+def draw_info(image, fps, mode, number, stable_gesture_text="", fsm_text=""):
     cv.putText(image, "FPS:" + str(fps), (10, 30), cv.FONT_HERSHEY_SIMPLEX,
                1.0, (0, 0, 0), 4, cv.LINE_AA)
     cv.putText(image, "FPS:" + str(fps), (10, 30), cv.FONT_HERSHEY_SIMPLEX,
@@ -536,8 +693,21 @@ def draw_info(image, fps, mode, number):
             cv.putText(image, "NUM:" + str(number), (10, 110),
                        cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1,
                        cv.LINE_AA)
+    if stable_gesture_text != "":
+        cv.putText(image, "Stable Gesture:" + stable_gesture_text, (10, 140),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv.LINE_AA)
+        cv.putText(image, "Stable Gesture:" + stable_gesture_text, (10, 140),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv.LINE_AA)
+
+    if fsm_text != "":
+        cv.putText(image, "Sequence State:" + fsm_text, (10, 170),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv.LINE_AA)
+        cv.putText(image, "Sequence State:" + fsm_text, (10, 170),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv.LINE_AA)
     return image
 
+def toggle_light():
+    print('>>TOGGLE LIGHT')
 
 if __name__ == '__main__':
     main()
