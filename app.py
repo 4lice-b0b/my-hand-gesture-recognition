@@ -12,9 +12,9 @@ import mediapipe as mp
 from utils import CvFpsCalc
 from model import KeyPointClassifier
 from model import PointHistoryClassifier
-
+from model import DigitClassifier
 import time
-
+from mediapipe.framework.formats import landmark_pb2
 class GestureSequenceDetector:
     """
     用于识别 OPEN -> FIST -> OPEN 序列
@@ -47,6 +47,8 @@ class GestureSequenceDetector:
         self.step_timeout = step_timeout
 
     def reset(self):
+  
+       
         self.state = self.STATE_IDLE
         self.last_state_time = time.time()
 
@@ -84,36 +86,42 @@ class GestureSequenceDetector:
         """
         now = time.time()
 
-        # 冷却中：不响应
+        #冷却中：不响应
         if now - self.last_trigger_time < self.cooldown_time:
             self.stable_window.append(hand_sign_id)
             stable_gesture = self._get_stable_gesture()
+            
             return False, stable_gesture, "COOLDOWN"
 
         self.stable_window.append(hand_sign_id)
         stable_gesture = self._get_stable_gesture()
 
-        # 没有稳定结果，不推进状态机
+        #没有稳定结果，不推进状态机
         if stable_gesture is None:
-            # 但如果已经在序列中，要检查是否超时
+            #但如果已经在序列中，要检查是否超时
             if self.state != self.STATE_IDLE:
                 if now - self.last_state_time > self.step_timeout:
                     self.reset()
+                   
             return False, None, self._state_name()
 
-        # 只在“稳定手势发生变化”时才作为一个新事件
+        #只在“稳定手势发生变化”时才作为一个新事件
         if stable_gesture == self.last_stable_gesture:
-            if self.state != self.STATE_IDLE:
+            if self.state ==self.STATE_GOT_FIST:
                 if now - self.last_state_time > self.step_timeout:
+                    
                     self.reset()
-            return False, stable_gesture, self._state_name()
+            
+                return False, stable_gesture, self._state_name()
 
         self.last_stable_gesture = stable_gesture
 
-        # 状态机转移
+        #状态机转移
         if self.state == self.STATE_IDLE:
+            
             if stable_gesture == "OPEN":
                 self.state = self.STATE_GOT_OPEN_1
+              
                 self.last_state_time = now
 
         elif self.state == self.STATE_GOT_OPEN_1:
@@ -123,23 +131,25 @@ class GestureSequenceDetector:
                 self.state = self.STATE_GOT_FIST
                 self.last_state_time = now
             elif stable_gesture == "OPEN":
-                # 继续等待，不重置
+                #继续等待，不重置
                 self.last_state_time = now
             else:
-                self.reset()
+                #self.reset()
+                pass
 
         elif self.state == self.STATE_GOT_FIST:
             if now - self.last_state_time > self.step_timeout:
                 self.reset()
             elif stable_gesture == "OPEN":
-                # 识别成功
+                #识别成功
                 self.last_trigger_time = now
                 self.reset()
                 return True, stable_gesture, "TRIGGERED"
             elif stable_gesture == "FIST":
                 self.last_state_time = now
             else:
-                self.reset()
+                #self.reset()
+                pass
 
         return False, stable_gesture, self._state_name()
 
@@ -190,7 +200,8 @@ def main():
     use_brect = True
 
     # Camera preparation ###############################################################
-    cap = cv.VideoCapture(cap_device)
+    #cap = cv.VideoCapture(cap_device)
+    cap = cv.VideoCapture(cap_device, cv.CAP_DSHOW)
     cap.set(cv.CAP_PROP_FRAME_WIDTH, cap_width)
     cap.set(cv.CAP_PROP_FRAME_HEIGHT, cap_height)
 
@@ -198,7 +209,7 @@ def main():
     mp_hands = mp.solutions.hands
     hands = mp_hands.Hands(
         static_image_mode=use_static_image_mode,
-        max_num_hands=1,
+        max_num_hands=2,
         min_detection_confidence=min_detection_confidence,
         min_tracking_confidence=min_tracking_confidence,
     )
@@ -206,6 +217,8 @@ def main():
     keypoint_classifier = KeyPointClassifier()
 
     point_history_classifier = PointHistoryClassifier()
+
+
 
     # Read labels ###########################################################
     with open('model/keypoint_classifier/keypoint_classifier_label.csv',
@@ -222,13 +235,19 @@ def main():
         point_history_classifier_labels = [
             row[0] for row in point_history_classifier_labels
         ]
+   
+    # 数字识别模型
+    digit_classifier = DigitClassifier() 
+    # with open('model/digit_classifier/number.csv', encoding='utf-8-sig') as f:
+    #     digit_labels = [row[0] for row in csv.reader(f)]
+    digit_labels = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
     gesture_sequence_detector = GestureSequenceDetector(
         open_id=0,
         fist_id=1,
         stable_window_size=7,   # 最近7帧投票
         stable_threshold=0.7,   # 至少70%一致才算稳定
         step_timeout=1.2,       # 每一步最多间隔1.2秒
-        cooldown_time=0.5       # 触发后冷却1.5秒
+        cooldown_time=0.5       # 触发后冷却时间
     )
     # FPS Measurement ########################################################
     cvFpsCalc = CvFpsCalc(buffer_len=10)
@@ -258,7 +277,7 @@ def main():
         if not ret:
             break
         image = cv.flip(image, 1)  # Mirror display
-        debug_image = copy.deepcopy(image)
+        debug_image = image.copy()
 
         # Detection implementation #############################################################
         image = cv.cvtColor(image, cv.COLOR_BGR2RGB)
@@ -271,8 +290,12 @@ def main():
         if results.multi_hand_landmarks is not None:
             for hand_landmarks, handedness in zip(results.multi_hand_landmarks,
                                                   results.multi_handedness):
+                
+                hand_label = handedness.classification[0].label     #左手或右手
+
                 # Bounding box calculation
                 brect = calc_bounding_rect(debug_image, hand_landmarks)
+               
                 # Landmark calculation
                 landmark_list = calc_landmark_list(debug_image, hand_landmarks)
         
@@ -283,47 +306,57 @@ def main():
                 pre_processed_point_history_list = pre_process_point_history(
                     debug_image, point_history)
                 # Write to the dataset file
-                logging_csv(number, mode, pre_processed_landmark_list,
-                            pre_processed_point_history_list)
+                # logging_csv(number, mode, pre_processed_landmark_list,
+                #             pre_processed_point_history_list)
 
                 # Hand sign classification
-                hand_sign_id = keypoint_classifier(pre_processed_landmark_list)
+                if hand_label == "Right":
+                    hand_sign_id = keypoint_classifier(pre_processed_landmark_list)
 
-                triggered, stable_gesture, fsm_text = gesture_sequence_detector.update(hand_sign_id)
-                stable_gesture_text = stable_gesture if stable_gesture is not None else ""
-                fsm_state_text = fsm_text
-                if triggered:
-                    toggle_light()
+                    triggered, stable_gesture, fsm_text = gesture_sequence_detector.update(hand_sign_id)
+                    stable_gesture_text = stable_gesture if stable_gesture is not None else ""
+                    fsm_state_text = fsm_text
+                    if triggered:
+                        toggle_light()
 
-                if hand_sign_id == 2:  # Point gesture
-                    point_history.append(landmark_list[8])
-                else:
-                    point_history.append([0, 0])
-                    stable_gesture_text = ""
-                    fsm_state_text = "NO_HAND"
+                    if hand_sign_id == 2:  # Point gesture
+                        point_history.append(landmark_list[8])
+                    else:
+                        point_history.append([0, 0])
+                        # stable_gesture_text = ""
+                        # fsm_state_text = "NO_HAND"
 
-                # Finger gesture classification
-                finger_gesture_id = 0
-                point_history_len = len(pre_processed_point_history_list)
-                if point_history_len == (history_length * 2):
-                    finger_gesture_id = point_history_classifier(
-                        pre_processed_point_history_list)
+                    # Finger gesture classification
+                    finger_gesture_id = 0
+                    point_history_len = len(pre_processed_point_history_list)
+                    if point_history_len == (history_length * 2):
+                        finger_gesture_id = point_history_classifier(
+                            pre_processed_point_history_list)
 
-                # Calculates the gesture IDs in the latest detection
-                finger_gesture_history.append(finger_gesture_id)
-                most_common_fg_id = Counter(
-                    finger_gesture_history).most_common()
+                    # Calculates the gesture IDs in the latest detection
+                    finger_gesture_history.append(finger_gesture_id)
+                    most_common_fg_id = Counter(
+                        finger_gesture_history).most_common()
 
-                # Drawing part
+                    # Drawing part
+
+                    debug_image = draw_info_text(
+                        debug_image,
+                        brect,
+                        handedness,
+                        keypoint_classifier_labels[hand_sign_id],
+                        point_history_classifier_labels[most_common_fg_id[0][0]],
+                    )
+                elif hand_label == "Left":
+                    # 左手：走数字识别推理
+                    digit_id = digit_classifier(pre_processed_landmark_list)
+                    digit_text = digit_labels[digit_id]
+                    # 在界面上显示识别到的数字
+                    cv.putText(debug_image, f"Left Hand Digit: {digit_text}", (10, 200), 
+                            cv.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
                 debug_image = draw_bounding_rect(use_brect, debug_image, brect)
                 debug_image = draw_landmarks(debug_image, landmark_list)
-                debug_image = draw_info_text(
-                    debug_image,
-                    brect,
-                    handedness,
-                    keypoint_classifier_labels[hand_sign_id],
-                    point_history_classifier_labels[most_common_fg_id[0][0]],
-                )
+                
         else:
             point_history.append([0, 0])
 
@@ -659,7 +692,7 @@ def draw_info_text(image, brect, handedness, hand_sign_text,
     cv.putText(image, info_text, (brect[0] + 5, brect[1] - 4),
                cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv.LINE_AA)
 
-    if finger_gesture_text != "":
+    if finger_gesture_text != "": #  如果有手指手势文本，则在图像上绘制该信息
         cv.putText(image, "Finger Gesture:" + finger_gesture_text, (10, 60),
                    cv.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4, cv.LINE_AA)
         cv.putText(image, "Finger Gesture:" + finger_gesture_text, (10, 60),
@@ -667,6 +700,8 @@ def draw_info_text(image, brect, handedness, hand_sign_text,
                    cv.LINE_AA)
 
     return image
+
+# def draw_number_text(image,)
 
 
 def draw_point_history(image, point_history):
