@@ -15,6 +15,10 @@ from model import PointHistoryClassifier
 from model import DigitClassifier
 import time
 from mediapipe.framework.formats import landmark_pb2
+
+import os
+import psutil
+import serial
 class GestureSequenceDetector:
     """
     用于识别 OPEN -> FIST -> OPEN 序列
@@ -47,6 +51,9 @@ class GestureSequenceDetector:
         self.step_timeout = step_timeout
 
     def reset(self):
+        """
+        重置状态
+        """
   
        
         self.state = self.STATE_IDLE
@@ -54,10 +61,7 @@ class GestureSequenceDetector:
 
     def _get_stable_gesture(self):
         """
-        对最近几帧 hand_sign_id 做投票，返回稳定手势:
-        - "OPEN"
-        - "FIST"
-        - None
+        对最近几帧 hand_sign_id 做投票，返回稳定手势
         """
         if len(self.stable_window) < self.stable_window.maxlen:
             return None
@@ -98,7 +102,7 @@ class GestureSequenceDetector:
 
         #没有稳定结果，不推进状态机
         if stable_gesture is None:
-            #但如果已经在序列中，要检查是否超时
+            #检查是否超时
             if self.state != self.STATE_IDLE:
                 if now - self.last_state_time > self.step_timeout:
                     self.reset()
@@ -141,7 +145,7 @@ class GestureSequenceDetector:
             if now - self.last_state_time > self.step_timeout:
                 self.reset()
             elif stable_gesture == "OPEN":
-                #识别成功
+                #识别成功，触发控制开关
                 self.last_trigger_time = now
                 self.reset()
                 return True, stable_gesture, "TRIGGERED"
@@ -154,6 +158,9 @@ class GestureSequenceDetector:
         return False, stable_gesture, self._state_name()
 
     def _state_name(self):
+        """
+        返回状态文本
+        """
         if self.state == self.STATE_IDLE:
             return "IDLE"
         elif self.state == self.STATE_GOT_OPEN_1:
@@ -162,19 +169,169 @@ class GestureSequenceDetector:
             return "WAIT_OPEN_2"
         return "UNKNOWN"
     
+class Device:
+    """
+    通用设备类
+    每个设备有：
+    - 编号
+    - 名称
+    - 当前状态（开/关）
+    - 属性值 value（范围 0~10）
+    """
+    def __init__(self, device_id, name, init_value=5, min_value=0, max_value=10):
+        self.device_id = str(device_id)            # 设备编号
+        self.name = name                           # 设备名称
+        self.is_on = False
+
+        self.min_value = min_value
+        self.max_value = max_value
+        self.value = max(self.min_value, min(init_value, self.max_value))
+
+    # 触发开关
+    def toggle(self):
+        self.is_on = not self.is_on
+        state_text = "ON" if self.is_on else "OFF"
+        print(f"[DEVICE] {self.name} -> {state_text}")
+
+    # 增加属性值
+    def increase_value(self, step=1):
+        old_value = self.value
+        self.value = min(self.value + step, self.max_value)
+        if self.value != old_value:
+            print(f"[DEVICE] {self.name} value -> {self.value}")
+            return True
+        return False
+
+    # 减小属性值
+    def decrease_value(self, step=1):
+        old_value = self.value
+        self.value = max(self.value - step, self.min_value)
+        if self.value != old_value:
+            print(f"[DEVICE] {self.name} value -> {self.value}")
+            return True
+        return False
+
+    # 返回状态文本
+    def get_state_text(self):
+        return "ON" if self.is_on else "OFF"
+
+    # 返回属性值文本
+    def get_value_text(self):
+        return str(self.value)
+
+
+class DeviceManager:
+    """
+    设备管理器
+    功能：
+    1. 注册多个设备
+    2. 根据左手数字选择当前设备
+    3. 对当前设备执行开关控制
+    """
+    def __init__(self):
+        self.devices = {}
+        self.current_device_id = None
+        self.last_selected_time = 0.0
+        self.select_cooldown = 0.8   #防止左手抖动导致频繁切换设备
+
+    #注册设备
+    def register_device(self, device):
+        self.devices[device.device_id] = device
+
+    #选择设备
+    def select_device(self, device_id):
+        device_id = str(device_id)
+        now = time.time()
+
+        # 节流：避免每帧都重复切换
+        if now - self.last_selected_time < self.select_cooldown:
+            return False
+
+        if device_id in self.devices:
+            if self.current_device_id != device_id:
+                self.current_device_id = device_id
+                self.last_selected_time = now
+                print(f"[SELECT] 当前选中设备: {self.devices[device_id].name}")
+                return True
+        return False
+
+    #返回当前选中的设备类
+    def get_current_device(self):
+        if self.current_device_id is None:
+            return None
+        return self.devices.get(self.current_device_id)
+
+    #切换当前设备的状态
+    def toggle_current_device(self):
+        device = self.get_current_device()
+        if device is None:
+            print("[WARN] 当前没有选中任何设备")
+            return None
+        device.toggle()
+        return device
+
+    # 调整当前设备的属性值
+    def adjust_current_device_value(self, delta):
+        device = self.get_current_device()
+        if device is None:
+            print("[WARN] 当前没有选中任何设备")
+            return None
+
+        # 新增：设备关闭时，不允许调节属性值
+        if not device.is_on:
+            print(f"[WARN] {device.name} 当前为 OFF，不能调节属性值")
+            return None
+
+        if delta > 0:
+            changed = device.increase_value(delta)
+        elif delta < 0:
+            changed = device.decrease_value(-delta)
+        else:
+            changed = False
+
+        if not changed:
+            print(f"[INFO] {device.name} value 已到边界: {device.value}")
+
+        return device
+    
+
+    #返回当前设备的状态文本
+    def get_current_device_text(self):
+        device = self.get_current_device()
+        if device is None:
+            return "None"
+        return f"{device.name} ({device.get_state_text()}, Value={device.get_value_text()})"
+
+    #返回设备列表文本
+    def get_device_map_text(self):
+
+        lines = []
+        for device_id, device in self.devices.items():
+            lines.append(f"{device_id}:{device.name}")
+        return " | ".join(lines)
 
 def get_args():
+    """
+    解析命令行参数
+    """
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--device", type=int, default=0)
+
+    #设置窗口的宽度高度参数
     parser.add_argument("--width", help='cap width', type=int, default=960)
     parser.add_argument("--height", help='cap height', type=int, default=540)
 
+    #不使用静态模式
     parser.add_argument('--use_static_image_mode', action='store_true')
+
+    #检测手部的最低可信度阈值
     parser.add_argument("--min_detection_confidence",
                         help='min_detection_confidence',
                         type=float,
                         default=0.7)
+    
+    #手部追踪时的最低可信度阈值
     parser.add_argument("--min_tracking_confidence",
                         help='min_tracking_confidence',
                         type=int,
@@ -186,7 +343,7 @@ def get_args():
 
 
 def main():
-    # Argument parsing #################################################################
+    # 参数解析 ##################################################################################
     args = get_args()
 
     cap_device = args.device
@@ -199,13 +356,13 @@ def main():
 
     use_brect = True
 
-    # Camera preparation ###############################################################
+    # 摄像头准备 ###############################################################
     #cap = cv.VideoCapture(cap_device)
     cap = cv.VideoCapture(cap_device, cv.CAP_DSHOW)
     cap.set(cv.CAP_PROP_FRAME_WIDTH, cap_width)
     cap.set(cv.CAP_PROP_FRAME_HEIGHT, cap_height)
 
-    # Model load #############################################################
+    # mediapipe准备 #############################################################
     mp_hands = mp.solutions.hands
     hands = mp_hands.Hands(
         static_image_mode=use_static_image_mode,
@@ -214,19 +371,31 @@ def main():
         min_tracking_confidence=min_tracking_confidence,
     )
 
+    # 模型加载 #############################################################
     keypoint_classifier = KeyPointClassifier()
-
     point_history_classifier = PointHistoryClassifier()
+    digit_classifier = DigitClassifier() 
 
+    # 设备管理器 #############################################################
+    device_manager = DeviceManager()
 
+    # 注册不同设备（左手数字 -> 对应设备）
+    device_manager.register_device(Device("1", "Light"))
+    device_manager.register_device(Device("2", "Fan"))
+    device_manager.register_device(Device("3", "AirConditioner"))
+    device_manager.register_device(Device("4", "TV"))
+    device_manager.register_device(Device("5", "Curtain"))
 
-    # Read labels ###########################################################
-    with open('model/keypoint_classifier/keypoint_classifier_label.csv',
-              encoding='utf-8-sig') as f:
-        keypoint_classifier_labels = csv.reader(f)
-        keypoint_classifier_labels = [
-            row[0] for row in keypoint_classifier_labels
-        ]
+    # with open('model/keypoint_classifier/keypoint_classifier_label.csv',
+    #           encoding='utf-8-sig') as f:
+    #     keypoint_classifier_labels = csv.reader(f)
+    #     keypoint_classifier_labels = [
+    #         row[0] for row in keypoint_classifier_labels
+    #     ]
+     
+    
+    keypoint_classifier_labels = ['Open', 'Close', 'Pointer', 'OK']         #手势分类标签
+    digit_labels = ['1', '2', '3', '4', '5', '6', '7', '8', '9']            #数字分类标签
 
     with open(
             'model/point_history_classifier/point_history_classifier_label.csv',
@@ -236,88 +405,126 @@ def main():
             row[0] for row in point_history_classifier_labels
         ]
    
-    # 数字识别模型
-    digit_classifier = DigitClassifier() 
+
+
     # with open('model/digit_classifier/number.csv', encoding='utf-8-sig') as f:
     #     digit_labels = [row[0] for row in csv.reader(f)]
-    digit_labels = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+
+    #手势序列检测器
     gesture_sequence_detector = GestureSequenceDetector(
         open_id=0,
         fist_id=1,
-        stable_window_size=7,   # 最近7帧投票
-        stable_threshold=0.7,   # 至少70%一致才算稳定
-        step_timeout=1.2,       # 每一步最多间隔1.2秒
-        cooldown_time=0.5       # 触发后冷却时间
+        stable_window_size=7,   #最近7帧投票
+        stable_threshold=0.7,   #至少70%一致才算稳定
+        step_timeout=1.2,       #每一步最多间隔1.2秒
+        cooldown_time=0.5       #触发后冷却时间
     )
-    # FPS Measurement ########################################################
+    #FPS计算器
     cvFpsCalc = CvFpsCalc(buffer_len=10)
 
-    # Coordinate history #################################################################
+    #？？？
     history_length = 16
     point_history = deque(maxlen=history_length)
 
-    # Finger gesture history ################################################
+    #？？？
     finger_gesture_history = deque(maxlen=history_length)
-
-    #  ########################################################################
+    # 动态手势控制属性值：冷却与去重
+    dynamic_adjust_cooldown = 0.35   # 两次调节最小间隔（秒）
+    last_dynamic_adjust_time = 0.0
+    last_dynamic_gesture_id = 0
     mode = 0
 
+    #记录时间
+    process = psutil.Process(os.getpid())
+    last_perf_log_time = time.time()
+
+    #记录cpu资源占用
+    process.cpu_percent(interval=None)
+    psutil.cpu_percent(interval=None)
+
+    ser = serial.Serial(
+    port='COM8',       # 改成你自己的串口号
+    baudrate=115200,   # 要和STM32一致
+    bytesize=8,
+    parity='N',
+    stopbits=1,
+    timeout=1
+    )
     while True:
+
+        frame_start_time = time.time()
+
         fps = cvFpsCalc.get()
-        stable_gesture_text = ""
-        fsm_state_text = ""
-        # Process Key (ESC: end) #################################################
+        stable_gesture_text = ""            #稳定的手势文本
+        fsm_state_text = ""                 #状态机状态文本
+
+        #模式切换
         key = cv.waitKey(10)
-        if key == 27:  # ESC
+       
+        if key == 27:  
             break
         number, mode = select_mode(key, mode)
-
-        # Camera capture #####################################################
+        
+        #摄像头读取
         ret, image = cap.read()
         if not ret:
             break
-        image = cv.flip(image, 1)  # Mirror display
-        debug_image = image.copy()
+        image = cv.flip(image, 1)           #左右翻转
+        debug_image = image.copy()          #复制图像
 
-        # Detection implementation #############################################################
-        image = cv.cvtColor(image, cv.COLOR_BGR2RGB)
+       
+        image = cv.cvtColor(image, cv.COLOR_BGR2RGB)            #图像格式转换
 
         image.flags.writeable = False
-        results = hands.process(image)
+        results = hands.process(image)          #检测手部
         image.flags.writeable = True
 
-        #  ####################################################################
+        #如果检测到手部
         if results.multi_hand_landmarks is not None:
+
+            
             for hand_landmarks, handedness in zip(results.multi_hand_landmarks,
                                                   results.multi_handedness):
+                """
+                hand_landmarks:手部关键点
+                handedness:手部方向(左右)
+                """
                 
                 hand_label = handedness.classification[0].label     #左手或右手
 
-                # Bounding box calculation
-                brect = calc_bounding_rect(debug_image, hand_landmarks)
+                
+                brect = calc_bounding_rect(debug_image, hand_landmarks)     #计算手部边界框
                
-                # Landmark calculation
-                landmark_list = calc_landmark_list(debug_image, hand_landmarks)
+                landmark_list = calc_landmark_list(debug_image, hand_landmarks) #提取手部关键点
         
-                # Conversion to relative coordinates / normalized coordinates
-                pre_processed_landmark_list = pre_process_landmark(
+                #预处理手部关键点列表
+                pre_processed_landmark_list = pre_process_landmark( 
                     landmark_list)
                
+               #预处理？？？
                 pre_processed_point_history_list = pre_process_point_history(
                     debug_image, point_history)
+                
                 # Write to the dataset file
                 # logging_csv(number, mode, pre_processed_landmark_list,
                 #             pre_processed_point_history_list)
 
-                # Hand sign classification
+                #手势分类
                 if hand_label == "Right":
-                    hand_sign_id = keypoint_classifier(pre_processed_landmark_list)
+                    hand_sign_id = keypoint_classifier(pre_processed_landmark_list)     #手势分类推理
 
+                    """
+                    triggered:是否触发
+                    stable_gesture:手势
+                    fsm_text:状态机状态文本
+                    """
                     triggered, stable_gesture, fsm_text = gesture_sequence_detector.update(hand_sign_id)
                     stable_gesture_text = stable_gesture if stable_gesture is not None else ""
                     fsm_state_text = fsm_text
                     if triggered:
-                        toggle_light()
+                        controlled_device = device_manager.toggle_current_device()
+                        if controlled_device is not None:
+                            print(f"[ACTION] 已控制设备: {controlled_device.name}")
 
                     if hand_sign_id == 2:  # Point gesture
                         point_history.append(landmark_list[8])
@@ -326,19 +533,57 @@ def main():
                         # stable_gesture_text = ""
                         # fsm_state_text = "NO_HAND"
 
-                    # Finger gesture classification
+                    #？？？
                     finger_gesture_id = 0
                     point_history_len = len(pre_processed_point_history_list)
                     if point_history_len == (history_length * 2):
                         finger_gesture_id = point_history_classifier(
                             pre_processed_point_history_list)
 
-                    # Calculates the gesture IDs in the latest detection
+                    #？？？
                     finger_gesture_history.append(finger_gesture_id)
                     most_common_fg_id = Counter(
                         finger_gesture_history).most_common()
+                    
+                    if len(most_common_fg_id) > 0:
+                        dynamic_gesture_id = most_common_fg_id[0][0]
+                        if 0 <= dynamic_gesture_id < len(point_history_classifier_labels):
+                            dynamic_gesture_label = point_history_classifier_labels[dynamic_gesture_id]
 
-                    # Drawing part
+                    # -------------------------------------------------
+                    # 右手动态轨迹控制当前设备属性值
+                    # 约定：
+                    # id == 1 -> 顺时针 -> 属性值 +1
+                    # id == 2 -> 逆时针 -> 属性值 -1
+                    # -------------------------------------------------
+                    now_time = time.time()
+
+                    # 只有在右手做 Point 手势时，才允许动态轨迹控制
+                    if hand_sign_id == 2 and dynamic_gesture_id in [1, 2]:
+                        # 去重 + 冷却：避免同一个动态手势连续多帧疯狂触发
+                        if (
+                                now_time - last_dynamic_adjust_time > dynamic_adjust_cooldown):
+
+                            if dynamic_gesture_id == 1:
+                                controlled_device = device_manager.adjust_current_device_value(+1)
+                                if controlled_device is not None:
+                                    print(f"[ACTION] {controlled_device.name} 属性值增加到 {controlled_device.value}")
+
+                            elif dynamic_gesture_id == 2:
+                                controlled_device = device_manager.adjust_current_device_value(-1)
+                                if controlled_device is not None:
+                                    print(f"[ACTION] {controlled_device.name} 属性值减小到 {controlled_device.value}")
+
+                            last_dynamic_adjust_time = now_time
+                            last_dynamic_gesture_id = dynamic_gesture_id
+
+                            # 关键：触发后清空历史，等待重新积累一段新轨迹
+                            point_history.clear()
+                            finger_gesture_history.clear()
+                            last_dynamic_gesture_id = 0
+                    else:
+                        # 不处于有效动态控制状态时，允许下一次重新触发
+                        last_dynamic_gesture_id = 0
 
                     debug_image = draw_info_text(
                         debug_image,
@@ -347,13 +592,32 @@ def main():
                         keypoint_classifier_labels[hand_sign_id],
                         point_history_classifier_labels[most_common_fg_id[0][0]],
                     )
+                    print(point_history_classifier_labels[most_common_fg_id[0][0]], most_common_fg_id)
                 elif hand_label == "Left":
                     # 左手：走数字识别推理
                     digit_id = digit_classifier(pre_processed_landmark_list)
                     digit_text = digit_labels[digit_id]
+
+                    device_manager.select_device(digit_text)
+
+                    tmp = int(digit_text+'5',16)
+
+                    ser.write(tmp)
+
                     # 在界面上显示识别到的数字
                     cv.putText(debug_image, f"Left Hand Digit: {digit_text}", (10, 200), 
                             cv.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+                    
+                    # 显示当前选中的设备
+                    cv.putText(
+                        debug_image,
+                        f"Selected Device: {device_manager.get_current_device_text()}",
+                        (10, 230),
+                        cv.FONT_HERSHEY_SIMPLEX,
+                        0.8,
+                        (0, 255, 255),
+                        2
+                    )
                 debug_image = draw_bounding_rect(use_brect, debug_image, brect)
                 debug_image = draw_landmarks(debug_image, landmark_list)
                 
@@ -364,8 +628,48 @@ def main():
         debug_image = draw_info(debug_image, fps, mode, number,
                                 stable_gesture_text, fsm_state_text)
 
-        # Screen reflection #############################################################
+        cv.putText(
+            debug_image,
+            "Device Map: " + device_manager.get_device_map_text(),
+            (10, 260),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 0),
+            2
+        )
+
+        cv.putText(
+            debug_image,
+            "Current Device: " + device_manager.get_current_device_text(),
+            (10, 290),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 255),
+            2
+        )
+
+        frame_total_time = (time.time() - frame_start_time) * 1000 
+        now = time.time()
+        if now - last_perf_log_time >= 1.0:
+            cpu_percent_process = process.cpu_percent(interval=None)
+            memory_mb = process.memory_info().rss / 1024 / 1024
+            cpu_percent_system = psutil.cpu_percent(interval=None)
+
+            print(
+                f"[PERF] FPS={fps}, "
+                f"FrameTime={frame_total_time:.2f} ms, "
+                f"ProcessCPU={cpu_percent_process:.1f}%, "
+                f"SystemCPU={cpu_percent_system:.1f}%, "
+                f"Memory={memory_mb:.1f} MB"
+            )
+
+            last_perf_log_time = now
+
+        #屏幕显示
         cv.imshow('Hand Gesture Recognition', debug_image)
+
+ 
+
 
     cap.release()
     cv.destroyAllWindows()
@@ -739,10 +1043,11 @@ def draw_info(image, fps, mode, number, stable_gesture_text="", fsm_text=""):
                    cv.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv.LINE_AA)
         cv.putText(image, "Sequence State:" + fsm_text, (10, 170),
                    cv.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv.LINE_AA)
+        
+
     return image
 
-def toggle_light():
-    print('>>TOGGLE LIGHT')
+
 
 if __name__ == '__main__':
     main()
